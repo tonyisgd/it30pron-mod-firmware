@@ -4,9 +4,10 @@
 Features:
   * thermal recovery drain 80 -> 96 (+20%)
   * (X only) HSS heat-cost table 60/80/150 -> 48/64/120 (-20%)
-  * M power down to 1/512 (P=90), on-camera / master TX / receiver
-  * power readout turns red once the display enters the 1/256..1/512 extension
-  * Nikon wordmark on the lock screen
+  * M power down to 1/1024 (P=100), on-camera / master TX / receiver
+  * power readout turns red from 1/256 down to 1/1024, including 1/1024 custom display
+  * white Nikon wordmark near the top, created on LVGL's top layer so it stays
+    visible over all screens (one object, boot-zeroed pointer at 0x2001FF40)
 
 Based on the original iT30ProN_V1.02.bin (SHA-256 a6920833...1847e).
 No device is flashed by this script.
@@ -36,6 +37,12 @@ HSS_TABLE_VA = 0x0804FFAC
 HSS_ROWS, HSS_COLS = 11, 22
 
 # Colour / OFF-branch hooks.
+MTX_FMT_SITE = 0x080165AC         # fmt_MTX: original rsb.w r0, r0, #0x5a
+MTX_FMT_DONE = 0x080166E6         # fmt_MTX handled -> done
+MTX_FMT_SMALL = 0x080165B2        # fmt_MTX: fall through after rsb+uxth
+TX_FMT_CONT = 0x080171B0          # fmt_RX: after rsb+uxth store
+RX_FMT_SITE = 0x080171AA          # fmt_RX: original rsb.w r0, r0, #0x5a
+RX_FMT_DONE = 0x080172C4          # fmt_RX handled -> done
 MTX_COLOR_SITE = 0x080167E4       # first bl 0x08033072 in fmt_MTX
 MTX_OFF_SITE = 0x08016610         # bl 0x0803b02a (format "OFF")
 RX_COLOR_SITE = 0x08017332        # first bl 0x08033072 in fmt_RX
@@ -43,6 +50,11 @@ RX_OFF_SITE = 0x080171DA          # bl 0x0803b02a (format "OFF")
 DEN_MTX = 0x20000820 + 0x16
 DEN_RX = 0x20000820 + 0x18
 LOGO_SITE = 0x0804A55C            # bl 0x080494b4 near the end of lock-screen build
+LOGO_PTR = 0x2001FF40             # unused RAM word; cleared by boot_init
+LV_LAYER_TOP = 0x08033456         # lv_disp_get_layer_top(NULL)
+LV_OBJ_IS_VALID = 0x0803E880
+RESET_MAIN_LITERAL = 0x0800C2A4   # holds 0x0800C189 (__main|1)
+MAIN_ENTRY = 0x0800C188
 
 # LVGL helpers (mapped in Firmware Lab / perkins documentation).
 LV_SET_TEXT = 0x0803AFB4
@@ -54,10 +66,18 @@ LV_LABEL_CREATE = 0x0803A240
 LV_STYLE_COLOR = 0x08033072
 LV_LABEL_SET_FMT = 0x0803B02A
 INIT_CALL = 0x080494B4
+FONT_33 = 0x080664D4             # narrower digits font used by Firmware Lab for "1024"
 
 NIKON_FONT = 0x0805CAE0           # 24 px menu font (Latin glyphs available)
-NIKON_COLOR = 0x00FFE100          # Nikon-style yellow (RGB 0xFFE100)
-NIKON_STR_VA = 0x080B0C00         # fixed address in the unused FF cave
+NIKON_COLOR = 0x00FFFFFF          # white
+STR_BASE = 0x080B2000             # fixed string area in the unused FF cave
+NIKON_STR_VA = STR_BASE + 0x00
+STR_1024 = STR_BASE + 0x10
+STR_1 = STR_BASE + 0x18
+STR_SLASH = STR_BASE + 0x1A
+STR_PLUS = STR_BASE + 0x1C
+STR_0D = STR_BASE + 0x24
+STR_EMPTY = STR_BASE + 0x2C
 
 
 def b32(va: int) -> bytes:
@@ -89,9 +109,9 @@ def main() -> None:
         assert raw[off] == 0x50, hex(va)
         put(va, b"\x50", b"\x60", "thermal drain 80 -> 96 (+20%)")
 
-    # ------------------------------------------------------- 2. M 1/128 -> 1/512 clamps
-    # 2a. UI slider/decrement/validation sites, same scan as Firmware Lab but capped at 0x5A.
-    MAP = {0x46: 0x5A, 0x47: 0x5B, 0x15: 0x1B}
+    # ------------------------------------------------------ 2. M 1/128 -> 1/1024 clamps
+    # 2a. UI slider/decrement/validation sites, same scan as Firmware Lab capped at 0x64.
+    MAP = {0x46: 0x64, 0x47: 0x65, 0x15: 0x1E}
     rsb46 = []
     for off in range(0, min(len(raw) - 4, 0x48000), 2):
         h1, h2 = struct.unpack_from("<HH", raw, off)
@@ -107,8 +127,8 @@ def main() -> None:
         ("sync_M2", rsb46[15] - 0x18, rsb46[15] + 0x46),
     ]
     # slider 0.3 step ceiling, progress bar range
-    put(0x08048690, bytes.fromhex("4ff0150a"), bytes.fromhex("4ff01b0a"), "slider 0.3EV ceiling 0x15->0x1B")
-    put(0x08048A44, b"\x47\x22", b"\x5b\x22", "TX progress range 0x47->0x5B")
+    put(0x08048690, bytes.fromhex("4ff0150a"), bytes.fromhex("4ff01e0a"), "slider 0.3EV ceiling 0x15->0x1E")
+    put(0x08048A44, b"\x47\x22", b"\x65\x22", "TX progress range 0x47->0x65")
     # touch/press power-decrement clamps in first 16 KiB (0x46 29 ... 0x46 20 pattern)
     pos = 0
     while True:
@@ -116,11 +136,11 @@ def main() -> None:
         if p < 0:
             break
         if raw[p + 4:p + 6] == b"\x46\x20":
-            put(BASE + p, b"\x46\x29", b"\x5a\x29", "step-down clamp cmp 0x46->0x5A")
-            put(BASE + p + 4, b"\x46\x20", b"\x5a\x20", "step-down clamp mov 0x46->0x5A")
+            put(BASE + p, b"\x46\x29", b"\x64\x29", "step-down clamp cmp 0x46->0x64")
+            put(BASE + p + 4, b"\x46\x20", b"\x64\x20", "step-down clamp mov 0x46->0x64")
         pos = p + 2
     # cl46_sites function leftovers
-    put(0x0801498C, bytes.fromhex("462884bf4620"), bytes.fromhex("5a2884bf5a20"), "M step clamp block")
+    put(0x0801498C, bytes.fromhex("462884bf4620"), bytes.fromhex("642884bf6420"), "M step clamp block")
     # background period validation loop
     pos = 0x08018000 - BASE
     end_b = 0x0801A500 - BASE
@@ -134,10 +154,10 @@ def main() -> None:
         elif p >= 4 and raw[p - 4:p - 2] == b"\x46\x22":
             m2 = p - 4
         if m2 >= 0:
-            put(BASE + m2, b"\x46\x22", b"\x5a\x22", "period clamp mov r2,0x46->0x5A")
-            put(BASE + p, b"\x46\x28", b"\x5a\x28", "period clamp cmp r0,0x46->0x5A")
+            put(BASE + m2, b"\x46\x22", b"\x64\x22", "period clamp mov r2,0x46->0x64")
+            put(BASE + p, b"\x46\x28", b"\x64\x28", "period clamp cmp r0,0x46->0x64")
         pos = p + 2
-    put(0x080163C6, b"\x46\x25", b"\x5a\x25", "period clamp mov r5,0x46->0x5A")
+    put(0x080163C6, b"\x46\x25", b"\x64\x25", "period clamp mov r5,0x46->0x64")
     # walk the six slider ranges and rewrite exact power-related immediates.
     for tag, va_s, va_e in ranges:
         off = va_s - BASE
@@ -153,11 +173,11 @@ def main() -> None:
                     put(va, raw[off:off + 4], struct.pack("<HH", hw, (hw2 & 0xFF00) | nimm),
                         f"{tag}: rsb/wide imm {imm:#x}->{nimm:#x}")
                 elif hw == 0xF04F and (hw2 & 0xF0FF) == 0x46:
-                    put(va, raw[off:off + 4], struct.pack("<HH", hw, (hw2 & 0xFF00) | 0x5A),
-                        f"{tag}: mov.w #0x46->0x5A")
+                    put(va, raw[off:off + 4], struct.pack("<HH", hw, (hw2 & 0xFF00) | 0x64),
+                        f"{tag}: mov.w #0x46->0x64")
                 elif (hw & 0xFFF0) == 0xF1B0 and hw2 in (0x0F46, 0x0F15):
                     imm = hw2 & 0xFF
-                    nimm = 0x5A if imm == 0x46 else 0x1B
+                    nimm = 0x64 if imm == 0x46 else 0x1E
                     put(va, raw[off:off + 4], struct.pack("<HH", hw, (hw2 & 0xFF00) | nimm),
                         f"{tag}: cmp.w #{imm:#x}->#{nimm:#x}")
                 off += 4
@@ -171,18 +191,18 @@ def main() -> None:
                 off += 2
 
     # 2b. explicit clamps which the generic scan does not cover
-    put(0x0804868C, bytes.fromhex("4ff04608"), bytes.fromhex("4ff05a08"), "slider sync M #0x46->0x5A")
-    put(0x08018F82, b"\x46\x2b", b"\x5a\x2b", "EEPROM power clamp cmp 0x46->0x5A")
-    put(0x080217A6, bytes.fromhex("462828bf4620"), bytes.fromhex("5a2828bf5a20"), "TCM lower clamp")
-    put(0x08016560, b"\x46\x28", b"\x5a\x28", "fmt_MTX entry power clamp")
-    put(0x0801716C, b"\x46\x28", b"\x5a\x28", "fmt_RX entry power clamp")
+    put(0x0804868C, bytes.fromhex("4ff04608"), bytes.fromhex("4ff06408"), "slider sync M #0x46->0x64")
+    put(0x08018F82, b"\x46\x2b", b"\x64\x2b", "EEPROM power clamp cmp 0x46->0x64")
+    put(0x080217A6, bytes.fromhex("462828bf4620"), bytes.fromhex("642828bf6420"), "TCM lower clamp")
+    put(0x08016560, b"\x46\x28", b"\x64\x28", "fmt_MTX entry power clamp")
+    put(0x0801716C, b"\x46\x28", b"\x64\x28", "fmt_RX entry power clamp")
     for va in (0x080163EA, 0x08016410, 0x0801641C, 0x080204B0, 0x080204BA):
-        put(va, b"\x46\x29", b"\x5a\x29", "power validation clamp 0x46->0x5A")
-    # RF 0xA9 receive path: allow M_pwr up to 0x5A in both normal routes.
-    put(0x0801B820, b"\x46\x2a", b"\x5a\x2a", "RF0xA9 RX upper clamp #1")
-    put(0x0801B828, b"\x46\x22", b"\x5a\x22", "RF0xA9 RX clamp #1")
-    put(0x0801B832, b"\x46\x2a", b"\x5a\x2a", "RF0xA9 RX upper clamp #2")
-    put(0x0801B83E, b"\x46\x22", b"\x5a\x22", "RF0xA9 RX clamp #2")
+        put(va, b"\x46\x29", b"\x64\x29", "power validation clamp 0x46->0x64")
+    # RF 0xA9 receive path: allow M_pwr up to 0x64 in both normal routes.
+    put(0x0801B820, b"\x46\x2a", b"\x64\x2a", "RF0xA9 RX upper clamp #1")
+    put(0x0801B828, b"\x46\x22", b"\x64\x22", "RF0xA9 RX clamp #1")
+    put(0x0801B832, b"\x46\x2a", b"\x64\x2a", "RF0xA9 RX upper clamp #2")
+    put(0x0801B83E, b"\x46\x22", b"\x64\x22", "RF0xA9 RX clamp #2")
 
     # -------------------------------------------------------------- 3. code cave
     blocks: list[tuple[str, int, bytes]] = []
@@ -199,12 +219,12 @@ def main() -> None:
         cur += len(code)
         return addr
 
-    # pulse lookup wrapper + 10-entry synthetic tail for P=81..90 (1/256-0.9 .. 1/512)
+    # pulse lookup wrapper + 20-entry synthetic tail for P=81..100 (1/256-0.9 .. 1/1024)
     emit("mp_wrap", """
 mp_wrap:
-    cmp r1, #0xf6
+    cmp r1, #0xec
     bcc.n mp_normal
-    subs r1, r1, #0xf6
+    subs r1, r1, #0xec
     adr.w r2, ext_pulse_tbl
     ldrh.w r0, [r2, r1, lsl #1]
     b.w 0x0801742e
@@ -213,6 +233,7 @@ mp_normal:
     b.w 0x0801742e
 .balign 4
 ext_pulse_tbl:
+    .hword 16,16,17,17,18,18,19,19,20,20
     .hword 21,21,22,22,22,23,23,23,24,24
 """)
 
@@ -244,6 +265,158 @@ rsb_ok_{idx}:
 """)
         rsb_wrap_addrs[va] = a
 
+    # --------------------------------------------------------- 1/1024 display
+    # Stock formatter only has TBB branches for 1/1..1/512. For P>0x5A (91..100)
+    # borrow Firmware Lab's display strategy: denominator "1024" in FONT_33,
+    # numerator "1", slash "/", and "+0.x" (1/3-step UI) or "0.x" (0.1-step UI).
+    fmt1024_mtx = emit("fmt1024_mtx", """
+fmt1024_mtx:
+    cmp r0, #0x5a
+    bhi.w fmt1024_mtx_ext
+    rsb.w r0, r0, #0x5a
+    uxth r0, r0
+    b.w 0x080165b2
+fmt1024_mtx_ext:
+    push.w {r0, r1, r2, r3, r12, lr}
+    movw r0, #0x0ed4
+    movt r0, #0x2000
+    ldrb r3, [r0, #0xc]
+    ldrb r2, [r8]
+    rsb.w r2, r2, #0x64
+    cmp r3, #0
+    bne.w fmt1024_mtx_dec
+    mov r0, r4
+    movw r1, #0x64d4
+    movt r1, #0x0806
+    movs r2, #0
+    bl 0x080402cc
+    mov r0, r4
+    movw r1, #0x2010
+    movt r1, #0x080b
+    bl 0x0803afb4
+    mov r0, r7
+    movw r1, #0x2018
+    movt r1, #0x080b
+    bl 0x0803afb4
+    mov r0, r5
+    movw r1, #0x201a
+    movt r1, #0x080b
+    bl 0x0803afb4
+    ldrb r2, [r8]
+    rsb.w r2, r2, #0x64
+    cmp r2, #0
+    bne.w fmt1024_mtx_frac
+    mov r0, r6
+    movw r1, #0x202c
+    movt r1, #0x080b
+    bl 0x0803afb4
+    b.w fmt1024_mtx_done
+fmt1024_mtx_frac:
+    mov r0, r6
+    movw r1, #0x201c
+    movt r1, #0x080b
+    bl 0x0803b02a
+    b.w fmt1024_mtx_done
+fmt1024_mtx_dec:
+    mov r0, r4
+    movw r1, #0x2024
+    movt r1, #0x080b
+    bl 0x0803b02a
+    mov r0, r7
+    movw r1, #0x202c
+    movt r1, #0x080b
+    bl 0x0803afb4
+    mov r0, r5
+    movw r1, #0x202c
+    movt r1, #0x080b
+    bl 0x0803afb4
+    mov r0, r6
+    movw r1, #0x202c
+    movt r1, #0x080b
+    bl 0x0803afb4
+fmt1024_mtx_done:
+    movw r3, #0x0820
+    movt r3, #0x2000
+    movw r0, #0x0400
+    strh.w r0, [r3, #0x16]
+    pop.w {r0, r1, r2, r3, r12, lr}
+    b.w 0x080166e6
+""")
+
+    fmt1024_rx = emit("fmt1024_rx", """
+fmt1024_rx:
+    cmp r0, #0x5a
+    bhi.w fmt1024_rx_ext
+    rsb.w r0, r0, #0x5a
+    uxth r0, r0
+    b.w 0x080171b0
+fmt1024_rx_ext:
+    push.w {r0, r1, r2, r3, r12, lr}
+    movw r0, #0x0ed4
+    movt r0, #0x2000
+    ldrb r3, [r0, #0xc]
+    ldrb r2, [r7]
+    rsb.w r2, r2, #0x64
+    cmp r3, #0
+    bne.w fmt1024_rx_dec
+    mov r0, r4
+    movw r1, #0x64d4
+    movt r1, #0x0806
+    movs r2, #0
+    bl 0x080402cc
+    mov r0, r4
+    movw r1, #0x2010
+    movt r1, #0x080b
+    bl 0x0803afb4
+    mov r0, r6
+    movw r1, #0x2018
+    movt r1, #0x080b
+    bl 0x0803afb4
+    mov r0, r5
+    movw r1, #0x201a
+    movt r1, #0x080b
+    bl 0x0803afb4
+    ldrb r2, [r7]
+    rsb.w r2, r2, #0x64
+    cmp r2, #0
+    bne.w fmt1024_rx_frac
+    mov r0, r8
+    movw r1, #0x202c
+    movt r1, #0x080b
+    bl 0x0803afb4
+    b.w fmt1024_rx_done
+fmt1024_rx_frac:
+    mov r0, r8
+    movw r1, #0x201c
+    movt r1, #0x080b
+    bl 0x0803b02a
+    b.w fmt1024_rx_done
+fmt1024_rx_dec:
+    mov r0, r4
+    movw r1, #0x2024
+    movt r1, #0x080b
+    bl 0x0803b02a
+    mov r0, r6
+    movw r1, #0x202c
+    movt r1, #0x080b
+    bl 0x0803afb4
+    mov r0, r5
+    movw r1, #0x202c
+    movt r1, #0x080b
+    bl 0x0803afb4
+    mov r0, r8
+    movw r1, #0x202c
+    movt r1, #0x080b
+    bl 0x0803afb4
+fmt1024_rx_done:
+    movw r3, #0x0820
+    movt r3, #0x2000
+    movw r0, #0x0400
+    strh.w r0, [r3, #0x18]
+    pop.w {r0, r1, r2, r3, r12, lr}
+    b.w 0x080172c4
+""")
+
     # Normal-colour / red-colour block for fmt_MTX
     mtx_color = emit("mtx_color", """
 mtx_color:
@@ -274,6 +447,13 @@ mtx_color:
     movs r2, #0
     mov r0, r7
     bl 0x080402b4
+    movw r0, #0x0000
+    movt r0, #0x00ff
+    bl 0x08032f20
+    mov r1, r0
+    movs r2, #0
+    mov r0, r6
+    bl 0x080402b4
     b.w mtx_after
 mtx_normal:
     bl 0x08033072
@@ -290,6 +470,11 @@ mtx_normal:
     mov r1, r0
     movs r2, #0
     mov r0, r7
+    bl 0x080402b4
+    bl 0x08033072
+    mov r1, r0
+    movs r2, #0
+    mov r0, r6
     bl 0x080402b4
 mtx_after:
     pop.w {r0, r1, r2, r3, r12, lr}
@@ -325,6 +510,13 @@ rx_color:
     movs r2, #0
     mov r0, r6
     bl 0x080402b4
+    movw r0, #0x0000
+    movt r0, #0x00ff
+    bl 0x08032f20
+    mov r1, r0
+    movs r2, #0
+    mov r0, r8
+    bl 0x080402b4
     b.w rx_after
 rx_normal:
     bl 0x08033072
@@ -341,6 +533,11 @@ rx_normal:
     mov r1, r0
     movs r2, #0
     mov r0, r6
+    bl 0x080402b4
+    bl 0x08033072
+    mov r1, r0
+    movs r2, #0
+    mov r0, r8
     bl 0x080402b4
 rx_after:
     pop.w {r0, r1, r2, r3, r12, lr}
@@ -376,34 +573,54 @@ logo_hook:
     push.w {r4, r5, r6, lr}
     movs r0, #0
     bl 0x080494b4
-    movw r0, #0x0614
-    movt r0, #0x2000
-    ldr.w r0, [r0, #0x4c]
+    movw r4, #0xff40
+    movt r4, #0x2001
+    ldr r5, [r4]
+    cmp r5, #0
+    beq.n logo_create
+    mov r0, r5
+    bl 0x0803e880
+    cmp r0, #0
+    bne.n logo_done
+logo_create:
+    movs r0, #0
+    bl 0x08033456
     bl 0x0803a240
-    mov r4, r0
-    mov r0, r4
-    movw r1, #0x0c00
+    mov r5, r0
+    str r5, [r4]
+    mov r0, r5
+    movw r1, #0x2000
     movt r1, #0x080b
     bl 0x0803afb4
-    mov r0, r4
+    mov r0, r5
     movw r1, #0xcae0
     movt r1, #0x0805
     movs r2, #0
     bl 0x080402cc
-    movw r0, #0xe100
+    movw r0, #0xffff
     movt r0, #0x00ff
     bl 0x08032f20
     mov r1, r0
     movs r2, #0
-    mov r0, r4
+    mov r0, r5
     bl 0x080402b4
-    mov r0, r4
+    mov r0, r5
     movs r1, #2
     movs r2, #0
-    movs r3, #24
+    movs r3, #4
     bl 0x0803bcd6
+logo_done:
     pop.w {r4, r5, r6, lr}
     b.w 0x0804a560
+""")
+
+    boot_init = emit("boot_init", """
+boot_init:
+    movw r0, #0xff40
+    movt r0, #0x2001
+    movs r1, #0
+    str r1, [r0]
+    b.w 0x0800c188
 """)
 
     # Put the cave into the image.
@@ -424,6 +641,8 @@ logo_hook:
 
     # colour/OFF/logo hooks
     for va, target, desc in (
+        (MTX_FMT_SITE, fmt1024_mtx, "fmt_MTX 1/1024 formatter"),
+        (RX_FMT_SITE, fmt1024_rx, "fmt_RX 1/1024 formatter"),
         (MTX_COLOR_SITE, mtx_color, "fmt_MTX colour hook"),
         (RX_COLOR_SITE, rx_color, "fmt_RX colour hook"),
         (MTX_OFF_SITE, off_mtx, "fmt_MTX OFF clears denominator"),
@@ -431,6 +650,8 @@ logo_hook:
         (LOGO_SITE, logo, "lock-screen Nikon label hook"),
     ):
         put(va, raw[va - BASE:va - BASE + 4], bw(va, target), desc)
+    put(RESET_MAIN_LITERAL, b32(0x0800C189), b32(boot_init | 1),
+        "reset vector -> boot_init clears persistent logo pointer, then __main")
 
     # Materialise byte edits on a fresh copy.
     base = bytearray(raw)
@@ -443,9 +664,20 @@ logo_hook:
     for name, addr, code in blocks:
         off = addr - BASE
         base[off:off + len(code)] = code
-    nikon_off = NIKON_STR_VA - BASE
-    assert all(b == 0xFF for b in raw[nikon_off:nikon_off + 6]), "Nikon string cave not blank"
-    base[nikon_off:nikon_off + 6] = b"Nikon\x00"
+    assert cur <= STR_BASE, (hex(cur), hex(STR_BASE))
+    strings = {
+        NIKON_STR_VA: b"Nikon\x00",
+        STR_1024: b"1024\x00",
+        STR_1: b"1\x00",
+        STR_SLASH: b"/\x00",
+        STR_PLUS: b"+0.%d\x00",
+        STR_0D: b"0.%d\x00",
+        STR_EMPTY: b"\x00",
+    }
+    for va, payload in strings.items():
+        off = va - BASE
+        assert all(b == 0xFF for b in raw[off:off + len(payload)]), ("string cave not blank", hex(va))
+        base[off:off + len(payload)] = payload
     # pad the rest of the used cave with FF (it already is, but make it deterministic)
     # Only overwrite bytes we claimed; untouched FF remains.
     # Recompute MD5 footer.
@@ -464,7 +696,7 @@ logo_hook:
         return h
 
     print(f"cave: {CAVE:#x}..{cur:#x} ({cur - CAVE} B)")
-    write("iT30ProN_V1.02_20pct_512.bin", base)
+    write("iT30ProN_V1.02_20pct_1024.bin", base)
 
     # X variant: same + HSS heat-cost table -20 percent.
     x = bytearray(base)
@@ -476,7 +708,7 @@ logo_hook:
         assert row == ORIG_HSS_ROW, (r, row)
         struct.pack_into("<22H", x, off, *LOW_HSS_ROW)
     x[FOOTER:FOOTER + 16] = hashlib.md5(x[:FOOTER]).digest()
-    write("iT30ProN_V1.02_20pct_512_X.bin", x)
+    write("iT30ProN_V1.02_20pct_1024_X.bin", x)
 
     # Emit a map for the report/verifier.
     print("blocks:")
