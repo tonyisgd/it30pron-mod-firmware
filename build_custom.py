@@ -5,9 +5,15 @@ Features:
   * thermal recovery drain 80 -> 96 (+20%)
   * (X only) HSS heat-cost table 60/80/150 -> 48/64/120 (-20%)
   * M power down to 1/1024 (P=100), on-camera / master TX / receiver
+  * step_M_power extended for all three dial/touch step sizes (fixes 1/256 wheel cap)
   * power readout turns red from 1/256 down to 1/1024, including 1/1024 custom display
-  * white Nikon wordmark near the top, created on LVGL's top layer so it stays
-    visible over all screens (one object, boot-zeroed pointer at 0x2001FF40)
+  * white Nikon wordmark near the top, placed once on LVGL's sys_layer (above
+    top_layer and all screens). Page-switch hook shows it on main pages 0..2
+    and power-on lock page 11; hides it on menu pages 3..10.
+  * Trigger Dist gets a visibly separate third MAX row (value 2): the two
+    stock rows are shortened, a third compact button is created, and a
+    three-way dot indicator/touch handler selects 0-30m / 1-100m / MAX.
+    MAX uses the stock full-power PA branch.
 
 Based on the original iT30ProN_V1.02.bin (SHA-256 a6920833...1847e).
 No device is flashed by this script.
@@ -23,6 +29,7 @@ import sys
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(ROOT, "pylibs"))
 from keystone import KS_ARCH_ARM, KS_MODE_THUMB, Ks  # noqa: E402
+from apply_native_ttl_fix import apply_bytes as apply_native_ttl_bytes  # noqa: E402
 
 ORIG = os.path.join(ROOT, "firmware", "iT30ProN_V1.02.bin")
 ORIG_SHA256 = "a6920833d267834e7ff41f537ce8b897bab47234013731ae79b4affcbf41847e"
@@ -36,7 +43,12 @@ DECAY_SITES = (0x080141CC, 0x080141D0, 0x080141E2, 0x080141E6)
 HSS_TABLE_VA = 0x0804FFAC
 HSS_ROWS, HSS_COLS = 11, 22
 
-# Colour / OFF-branch hooks.
+ # Colour / OFF-branch hooks.
+STEP3_UP_SITE = 0x08020352         # step_M_power: cmp r1,#0x51 / bhs (brighten, 1/3 stop)
+STEP3_DN_SITE = 0x080203C2         # step_M_power: cmp r1,#0x51 / bhs (darken, 1/3 stop)
+STEP3_UP_TBB = 0x08020356          # original 1/3-stop TBB (brighten)
+STEP3_DN_TBB = 0x080203CE          # original 1/3-stop TBB (darken)
+STEP_TAIL = 0x08020492             # common step_M_power return/clamp tail
 MTX_FMT_SITE = 0x080165AC         # fmt_MTX: original rsb.w r0, r0, #0x5a
 MTX_FMT_DONE = 0x080166E6         # fmt_MTX handled -> done
 MTX_FMT_SMALL = 0x080165B2        # fmt_MTX: fall through after rsb+uxth
@@ -50,11 +62,35 @@ RX_OFF_SITE = 0x080171DA          # bl 0x0803b02a (format "OFF")
 DEN_MTX = 0x20000820 + 0x16
 DEN_RX = 0x20000820 + 0x18
 LOGO_SITE = 0x0804A55C            # bl 0x080494b4 near the end of lock-screen build
-LOGO_PTR = 0x2001FF40             # unused RAM word; cleared by boot_init
-LV_LAYER_TOP = 0x08033456         # lv_disp_get_layer_top(NULL)
-LV_OBJ_IS_VALID = 0x0803E880
+LOGO_PTR = 0x2001FF40             # unused RAM word: persisted sys_layer label pointer
+STEP_LABEL_PTR = 0x2001FF44        # second sys_layer label, only visible in menus
+LV_LAYER_SYS = 0x08033444         # lv_disp_get_layer_sys(NULL); drawn above top_layer
+PAGE_SET_SITE = 0x0801FA94        # fn_0801fa94(new_page, ...) page switch
+PAGE_SET_BODY = 0x0801FA9A        # original push after its r0<12 early-out
+PAGE_MAIN_MAX = 2                 # page 0..2: main on-camera / master / receiver pages
+PAGE_LOCK = 11                    # page 11: power-on lock screen
+LV_ADD_FLAG = 0x0803BB9E
+LV_CLEAR_FLAG = 0x0803C4C6
 RESET_MAIN_LITERAL = 0x0800C2A4   # holds 0x0800C189 (__main|1)
-MAIN_ENTRY = 0x0800C188
+
+# Trigger Dist third visible option: value 2 = MAX.  We add one compact third
+# row to the Trigger Dist settings page (the two stock rows are shortened),
+# and replace only that row's highlight logic.  The settings carousel (STEP)
+# remains completely stock; the earlier menu crash came from extending it.
+DIST_ADD3_SITE = 0x0804B0D6       # str dot2; ldrb value (end of row build)
+DIST_BUILD_SEL_SITE = 0x0804B0DA  # mov.w r1,#1 (start of row highlight code)
+DIST_RENDER_SEL_SITE = 0x08016A2A # ldrb r0,[r5] (render-time highlight start)
+DIST_CLICK1_SITE = 0x0801E060     # movs r0,#1; strb r0,[r1]
+DIST_CLICK2_SITE = 0x0801E07C     # movs r0,#0; strb r0,[r1]
+DIST_CLICK_DONE = 0x0801E090      # common handler cleanup
+PA_DIST_SITE = 0x0801B336         # ldr r0,table; ldr r1,rf_state
+PA_DIST_BRANCH = 0x0801B33A       # stock cbz r5,full
+PA_DIST_FULL = 0x0801B368         # full/0-30m PA branch target
+RF_STATE = 0x20000394
+DIST_BTN3_PTR = 0x2001FF48
+DIST_LBL3_PTR = 0x2001FF4C
+DIST_DOT3_PTR = 0x2001FF50
+DIST_ROW = 0x200016B4
 
 # LVGL helpers (mapped in Firmware Lab / perkins documentation).
 LV_SET_TEXT = 0x0803AFB4
@@ -78,6 +114,9 @@ STR_SLASH = STR_BASE + 0x1A
 STR_PLUS = STR_BASE + 0x1C
 STR_0D = STR_BASE + 0x24
 STR_EMPTY = STR_BASE + 0x2C
+STR_MAX = STR_BASE + 0x30
+STR_STEP03 = STR_BASE + 0x40
+STR_STEP01 = STR_BASE + 0x50
 
 
 def b32(va: int) -> bytes:
@@ -141,6 +180,8 @@ def main() -> None:
         pos = p + 2
     # cl46_sites function leftovers
     put(0x0801498C, bytes.fromhex("462884bf4620"), bytes.fromhex("642884bf6420"), "M step clamp block")
+    put(0x080149C6, bytes.fromhex("46288cbf4620"), bytes.fromhex("64288cbf6420"),
+        "M step clamp block (second path, 1/3 step)")
     # background period validation loop
     pos = 0x08018000 - BASE
     end_b = 0x0801A500 - BASE
@@ -196,6 +237,14 @@ def main() -> None:
     put(0x080217A6, bytes.fromhex("462828bf4620"), bytes.fromhex("642828bf6420"), "TCM lower clamp")
     put(0x08016560, b"\x46\x28", b"\x64\x28", "fmt_MTX entry power clamp")
     put(0x0801716C, b"\x46\x28", b"\x64\x28", "fmt_RX entry power clamp")
+    put(0x08016568, b"\x46\x20", b"\x64\x20", "fmt_MTX entry clamp fallback 0x46->0x64")
+    put(0x08017174, b"\x46\x20", b"\x64\x20", "fmt_RX entry clamp fallback 0x46->0x64")
+    # fmt_MTX/M-power is used for M-mode power; always keep the fractional
+    # dB denominator display.  settings[0xC]=1 selects a %d.%d decimal
+    # (exposure-style) display in stock and made 0.1-step M look like TTL EV.
+    # Make the stock branch at 0x0801666C unconditional to the fractional path.
+    put(0x0801666C, raw[0x0801666C - BASE:0x0801666C - BASE + 2], b"\x1f\xe0",
+        "fmt_MTX: M power always uses fractional display, ignore display-mode decimal branch")
     for va in (0x080163EA, 0x08016410, 0x0801641C, 0x080204B0, 0x080204BA):
         put(va, b"\x46\x29", b"\x64\x29", "power validation clamp 0x46->0x64")
     # RF 0xA9 receive path: allow M_pwr up to 0x64 in both normal routes.
@@ -203,6 +252,18 @@ def main() -> None:
     put(0x0801B828, b"\x46\x22", b"\x64\x22", "RF0xA9 RX clamp #1")
     put(0x0801B832, b"\x46\x2a", b"\x64\x2a", "RF0xA9 RX upper clamp #2")
     put(0x0801B83E, b"\x46\x22", b"\x64\x22", "RF0xA9 RX clamp #2")
+
+    # 2c. Rotary dial and every other caller of step_M_power (0x08020320).
+    #     The stock routine has its own 0x50 caps in the 0.1-step and 1.0-step
+    #     directions, so touch could reach the extension while the wheel could not.
+    put(0x080203B8, bytes.fromhex("502938bf"), bytes.fromhex("642938bf"),
+        "step_M_power 0.1-step darken cap 0x50(1/256) -> 0x64(1/1024)")
+    put(0x08020484, bytes.fromhex("462998bf"), bytes.fromhex("642998bf"),
+        "step_M_power 1.0-step darken threshold 0x46 -> 0x64")
+    put(0x08020490, bytes.fromhex("50210d48"), bytes.fromhex("64210d48"),
+        "step_M_power 1.0-step darken fallback 0x50 -> 0x64")
+    put(0x080204C2, bytes.fromhex("46210846"), bytes.fromhex("64210846"),
+        "step_M_power final clamp fallback 0x46 -> 0x64")
 
     # -------------------------------------------------------------- 3. code cave
     blocks: list[tuple[str, int, bytes]] = []
@@ -265,6 +326,85 @@ rsb_ok_{idx}:
 """)
         rsb_wrap_addrs[va] = a
 
+    # ------------------------------------------------- 1/3-stop dial extension
+    # step_M_power holds the only remaining stock 0x50 caps and also uses
+    # TBB tables that stop at pwr=0x50. 0.1-step and 1.0-step are patched in
+    # place above; the two 1/3-stop branches are extended here. Low values
+    # (<0x50 for brighten, <0x50 for darken) still execute the original TBB.
+    # High values follow the same 1/3-stop grid the stock table uses:
+    # ..., 70, 73, 77, 80, 83, 87, 90, 93, 97, 100.
+    step3_up = emit("step3_up_ext", """
+step3_up_ext:
+    cmp r1, #0x50
+    bhi.w step3_up_high
+    b.w 0x08020356
+step3_up_high:
+    cmp r1, #0x53
+    bls.n step3_up_80
+    cmp r1, #0x57
+    bls.n step3_up_83
+    cmp r1, #0x5a
+    bls.n step3_up_87
+    cmp r1, #0x5d
+    bls.n step3_up_90
+    cmp r1, #0x61
+    bls.n step3_up_93
+    movs r1, #0x61
+    b.n step3_up_ret
+step3_up_80:
+    movs r1, #0x50
+    b.n step3_up_ret
+step3_up_83:
+    movs r1, #0x53
+    b.n step3_up_ret
+step3_up_87:
+    movs r1, #0x57
+    b.n step3_up_ret
+step3_up_90:
+    movs r1, #0x5a
+    b.n step3_up_ret
+step3_up_93:
+    movs r1, #0x5d
+step3_up_ret:
+    b.w 0x08020492
+""")
+
+    step3_dn = emit("step3_dn_ext", """
+step3_dn_ext:
+    cmp r1, #0x50
+    bhs.w step3_dn_high
+    b.w 0x080203ce
+step3_dn_high:
+    cmp r1, #0x53
+    blo.n step3_dn_83
+    cmp r1, #0x57
+    blo.n step3_dn_87
+    cmp r1, #0x5a
+    blo.n step3_dn_90
+    cmp r1, #0x5d
+    blo.n step3_dn_93
+    cmp r1, #0x61
+    blo.n step3_dn_97
+    movs r1, #0x64
+    b.n step3_dn_ret
+step3_dn_83:
+    movs r1, #0x53
+    b.n step3_dn_ret
+step3_dn_87:
+    movs r1, #0x57
+    b.n step3_dn_ret
+step3_dn_90:
+    movs r1, #0x5a
+    b.n step3_dn_ret
+step3_dn_93:
+    movs r1, #0x5d
+    b.n step3_dn_ret
+step3_dn_97:
+    movs r1, #0x61
+step3_dn_ret:
+    b.w 0x08020492
+""")
+
     # --------------------------------------------------------- 1/1024 display
     # Stock formatter only has TBB branches for 1/1..1/512. For P>0x5A (91..100)
     # borrow Firmware Lab's display strategy: denominator "1024" in FONT_33,
@@ -283,7 +423,7 @@ fmt1024_mtx_ext:
     ldrb r3, [r0, #0xc]
     ldrb r2, [r8]
     rsb.w r2, r2, #0x64
-    cmp r3, #0
+    cmp r3, r3
     bne.w fmt1024_mtx_dec
     mov r0, r4
     movw r1, #0x64d4
@@ -568,7 +708,43 @@ off_rx:
     b.w 0x080171de
 """)
 
-    logo = emit("logo", """
+    step_cb = emit("step_toggle_cb", """
+step_toggle_cb:
+    push.w {r4, lr}
+    mov r4, r0
+    bl 0x08037cd4
+    cmp r0, #4
+    bne.n step_cb_done
+    movw r1, #0x061b
+    movt r1, #0x2000
+    ldrb r1, [r1]
+    cmp r1, #3
+    blo.n step_cb_done
+    cmp r1, #0xa
+    bhi.n step_cb_done
+    movw r1, #0x009e
+    movt r1, #0x2000
+    ldrb r2, [r1]
+    eor.w r2, r2, #1
+    strb r2, [r1]
+    movw r0, #0xff44
+    movt r0, #0x2001
+    ldr r0, [r0]
+    cmp r2, #0
+    beq.n step_cb01
+    movw r1, #0x2040
+    movt r1, #0x080b
+    b.n step_cb_set
+step_cb01:
+    movw r1, #0x2050
+    movt r1, #0x080b
+step_cb_set:
+    bl 0x0803afb4
+step_cb_done:
+    pop.w {r4, pc}
+""")
+
+    logo_src = """
 logo_hook:
     push.w {r4, r5, r6, lr}
     movs r0, #0
@@ -577,14 +753,9 @@ logo_hook:
     movt r4, #0x2001
     ldr r5, [r4]
     cmp r5, #0
-    beq.n logo_create
-    mov r0, r5
-    bl 0x0803e880
-    cmp r0, #0
-    bne.n logo_done
-logo_create:
+    bne.n logo_show
     movs r0, #0
-    bl 0x08033456
+    bl 0x08033444
     bl 0x0803a240
     mov r5, r0
     str r5, [r4]
@@ -609,9 +780,289 @@ logo_create:
     movs r2, #0
     movs r3, #4
     bl 0x0803bcd6
+    movs r0, #0
+    bl 0x08033444
+    bl 0x0803a240
+    mov r6, r0
+    str r6, [r4, #4]
+    movw r0, #0x009e
+    movt r0, #0x2000
+    ldrb r0, [r0]
+    cmp r0, #0
+    beq.n logo_step01
+    movw r1, #0x2040
+    movt r1, #0x080b
+    b.n logo_step_set
+logo_step01:
+    movw r1, #0x2050
+    movt r1, #0x080b
+logo_step_set:
+    mov r0, r6
+    bl 0x0803afb4
+    mov r0, r6
+    movw r1, #0xcae0
+    movt r1, #0x0805
+    movs r2, #0
+    bl 0x080402cc
+    movw r0, #0xffff
+    movt r0, #0x00ff
+    bl 0x08032f20
+    mov r1, r0
+    movs r2, #0
+    mov r0, r6
+    bl 0x080402b4
+    mov r0, r6
+    movs r1, #3
+    mvn r2, #3
+    movs r3, #2
+    bl 0x0803bcd6
+    mov r0, r6
+    movs r1, #2
+    bl 0x0803bb9e
+    mov r0, r6
+    movw r1, #__STEP_CB_LOW__
+    movt r1, #__STEP_CB_HIGH__
+    movs r2, #0
+    movs r3, #0
+    bl 0x0803bb00
+    mov r0, r6
+    movs r1, #1
+    bl 0x0803bb9e
+logo_show:
+    mov r0, r5
+    movs r1, #1
+    bl 0x0803c4c6
 logo_done:
     pop.w {r4, r5, r6, lr}
     b.w 0x0804a560
+"""
+    logo_src = (logo_src
+                .replace("__STEP_CB_LOW__", hex((step_cb | 1) & 0xFFFF))
+                .replace("__STEP_CB_HIGH__", hex((step_cb | 1) >> 16)))
+    logo = emit("logo", logo_src)
+
+    page_set = emit("page_set_hook", """
+page_set_hook:
+    cmp r0, #0xc
+    bhs.w page_set_early_out
+    push.w {r0, r1, r2, r3, r4, r5, r12, lr}
+    movw r3, #0xff40
+    movt r3, #0x2001
+    ldr r3, [r3]
+    movw r4, #0xff44
+    movt r4, #0x2001
+    ldr r4, [r4]
+    cbz r3, page_set_done
+    cmp r0, #2
+    bls.w page_set_logo
+    cmp r0, #0xb
+    beq.w page_set_logo
+    mov r0, r3
+    movs r1, #1
+    bl 0x0803bb9e
+    cbz r4, page_set_done
+    mov r0, r4
+    movs r1, #1
+    bl 0x0803c4c6
+    b.n page_set_done
+page_set_logo:
+    mov r0, r3
+    movs r1, #1
+    bl 0x0803c4c6
+    cbz r4, page_set_done
+    mov r0, r4
+    movs r1, #1
+    bl 0x0803bb9e
+page_set_done:
+    pop.w {r0, r1, r2, r3, r4, r5, r12, lr}
+    b.w 0x0801fa9a
+page_set_early_out:
+    bx lr
+""")
+
+    # --------------------------------------------- Trigger Dist MAX (value 2)
+    # No carousel/settings-list changes in this build.  The two stock option
+    # rows are shortened, and a third full-width MAX button is added on the
+    # same Trigger Dist row page so all three choices are visible at once.
+    dist_cb = emit("dist_third_cb", """
+dist_third_cb:
+    push.w {r4, lr}
+    mov r4, r0
+    bl 0x08037cd4
+    cmp r0, #4
+    bne.n dist_cb_done
+    movw r1, #0x0616
+    movt r1, #0x2000
+    ldrb r1, [r1]
+    cmp r1, #0
+    bne.n dist_cb_done
+    movw r0, #0x0ed4
+    movt r0, #0x2000
+    movs r1, #2
+    strb r1, [r0]
+    bl 0x080169a4
+dist_cb_done:
+    pop.w {r4, pc}
+""")
+
+    dist_add_third = emit("dist_add_third", f"""
+dist_add_third:
+    str r0, [r5, #0x18]
+    push.w {{r4, lr}}
+    sub sp, #16
+    movw r0, #0x0134
+    str r0, [sp]
+    movs r0, #0x28
+    str r0, [sp, #4]
+    movs r0, #1
+    str r0, [sp, #8]
+    ldr.w r0, [r4, #0x70]
+    movs r1, #2
+    movs r2, #0
+    movs r3, #0x80
+    bl 0x08046620
+    movw r1, #0xff48
+    movt r1, #0x2001
+    str r0, [r1]
+    movs r2, #0
+    movs r3, #0
+    movw r1, #{(dist_cb | 1) & 0xffff:#x}
+    movt r1, #{(dist_cb | 1) >> 16:#x}
+    bl 0x0803bb00
+    bl 0x0803301e
+    str r0, [sp]
+    movw r0, #0x2030
+    movt r0, #0x080b
+    str r0, [sp, #8]
+    ldrh r0, [sp]
+    strh r0, [sp, #4]
+    movw r0, #0xcae0
+    movt r0, #0x0805
+    str r0, [sp]
+    movs r1, #7
+    movs r2, #0xd
+    movs r3, #0
+    movw r0, #0xff48
+    movt r0, #0x2001
+    ldr r0, [r0]
+    bl 0x08046950
+    movw r1, #0xff4c
+    movt r1, #0x2001
+    str r0, [r1]
+    bl 0x0803301e
+    str r0, [sp]
+    movw r0, #0xb1b0
+    movt r0, #0x0804
+    str r0, [sp, #8]
+    ldrh r0, [sp]
+    strh r0, [sp, #4]
+    movw r0, #0x25c0
+    movt r0, #0x0807
+    str r0, [sp]
+    movs r1, #8
+    mvn r2, #0x15
+    movs r3, #0
+    movw r0, #0xff48
+    movt r0, #0x2001
+    ldr r0, [r0]
+    bl 0x08046950
+    movw r1, #0xff50
+    movt r1, #0x2001
+    str r0, [r1]
+    add sp, #16
+    pop.w {{r4, lr}}
+    b.w 0x0804b0da
+""")
+
+    dist_apply_dots = emit("dist_apply_dots", """
+dist_apply_dots:
+    push.w {r4, r5, r6, lr}
+    mov r4, r0
+    ldr.w r0, [r4, #0xc]
+    movs r1, #1
+    bl 0x0803bb9e
+    ldr.w r0, [r4, #0x18]
+    movs r1, #1
+    bl 0x0803bb9e
+    movw r0, #0xff50
+    movt r0, #0x2001
+    ldr r0, [r0]
+    cmp r0, #0
+    beq.n dist_dots_no3
+    movs r1, #1
+    bl 0x0803bb9e
+dist_dots_no3:
+    movw r1, #0x0ed4
+    movt r1, #0x2000
+    ldrb r1, [r1]
+    cmp r1, #1
+    bne.n dist_dots_not1
+    ldr.w r0, [r4, #0xc]
+    movs r1, #1
+    bl 0x0803c4c6
+    b.n dist_dots_done
+dist_dots_not1:
+    cmp r1, #2
+    bne.n dist_dots_second
+    movw r0, #0xff50
+    movt r0, #0x2001
+    ldr r0, [r0]
+    movs r1, #1
+    bl 0x0803c4c6
+    b.n dist_dots_done
+dist_dots_second:
+    ldr.w r0, [r4, #0x18]
+    movs r1, #1
+    bl 0x0803c4c6
+dist_dots_done:
+    pop.w {r4, r5, r6, pc}
+""")
+
+    dist_render_sel = emit("dist_render_select", f"""
+dist_render_select:
+    mov r0, r4
+    bl {dist_apply_dots:#x}
+    pop.w {{r4, r5, r6, pc}}
+""")
+
+    dist_build_sel = emit("dist_build_select", f"""
+dist_build_select:
+    mov r0, r5
+    bl {dist_apply_dots:#x}
+    b.w 0x0804bafa
+""")
+
+    dist_click1 = emit("dist_click1_hook", """
+dist_click1_hook:
+    movs r0, #1
+    strb r0, [r1]
+    bl 0x080169a4
+    b.w 0x0801e090
+""")
+
+    dist_click2 = emit("dist_click2_hook", """
+dist_click2_hook:
+    movs r0, #0
+    strb r0, [r1]
+    bl 0x080169a4
+    b.w 0x0801e090
+""")
+
+    pa_dist = emit("pa_dist_hook", """
+pa_dist_hook:
+    cmp r5, #2
+    beq.n pa_dist_max
+    movw r0, #0xfcaa
+    movt r0, #0x0804
+    movw r1, #0x0394
+    movt r1, #0x2000
+    b.w 0x0801b33a
+pa_dist_max:
+    movw r0, #0xfcaa
+    movt r0, #0x0804
+    movw r1, #0x0394
+    movt r1, #0x2000
+    b.w 0x0801b368
 """)
 
     boot_init = emit("boot_init", """
@@ -620,6 +1071,7 @@ boot_init:
     movt r0, #0x2001
     movs r1, #0
     str r1, [r0]
+    str r1, [r0, #4]
     b.w 0x0800c188
 """)
 
@@ -641,17 +1093,36 @@ boot_init:
 
     # colour/OFF/logo hooks
     for va, target, desc in (
+        (STEP3_UP_SITE, step3_up, "step_M_power 1/3-step brighten extension"),
+        (STEP3_DN_SITE, step3_dn, "step_M_power 1/3-step darken extension"),
         (MTX_FMT_SITE, fmt1024_mtx, "fmt_MTX 1/1024 formatter"),
         (RX_FMT_SITE, fmt1024_rx, "fmt_RX 1/1024 formatter"),
         (MTX_COLOR_SITE, mtx_color, "fmt_MTX colour hook"),
         (RX_COLOR_SITE, rx_color, "fmt_RX colour hook"),
         (MTX_OFF_SITE, off_mtx, "fmt_MTX OFF clears denominator"),
         (RX_OFF_SITE, off_rx, "fmt_RX OFF clears denominator"),
+        (PAGE_SET_SITE, page_set, "page switch hook -> hide logo on menu pages"),
         (LOGO_SITE, logo, "lock-screen Nikon label hook"),
     ):
         put(va, raw[va - BASE:va - BASE + 4], bw(va, target), desc)
+
+    # Trigger Dist MAX: visible third row, three-way highlight, touch/PA only
+    # (the settings carousel remains byte-for-byte stock).
+    for va, target, desc in (
+        (DIST_ADD3_SITE, dist_add_third, "Trigger Dist: build compact third MAX row"),
+        (DIST_BUILD_SEL_SITE, dist_build_sel, "Trigger Dist: page-build three-way dot selection"),
+        (DIST_RENDER_SEL_SITE, dist_render_sel, "Trigger Dist: render-time three-way dot selection"),
+        (DIST_CLICK1_SITE, dist_click1, "Trigger Dist: option1 click sets 0-30m + refresh"),
+        (DIST_CLICK2_SITE, dist_click2, "Trigger Dist: option2 click sets 1-100m + refresh"),
+        (PA_DIST_SITE, pa_dist, "PA setter: MAX uses stock full-power branch"),
+    ):
+        put(va, raw[va - BASE:va - BASE + 4], bw(va, target), desc)
+    put(0x0804AFF4, raw[0x0804AFF4 - BASE:0x0804AFF4 - BASE + 2], b"\x28\x26",
+        "Trigger Dist: shorten option row height 0x34 -> 0x28")
+    put(0x0804B074, raw[0x0804B074 - BASE:0x0804B074 - BASE + 2], b"\x54\x23",
+        "Trigger Dist: move option2 row y=0x61 -> 0x54")
     put(RESET_MAIN_LITERAL, b32(0x0800C189), b32(boot_init | 1),
-        "reset vector -> boot_init clears persistent logo pointer, then __main")
+        "reset vector -> boot_init clears persistent-logo flag, then __main")
 
     # Materialise byte edits on a fresh copy.
     base = bytearray(raw)
@@ -673,6 +1144,9 @@ boot_init:
         STR_PLUS: b"+0.%d\x00",
         STR_0D: b"0.%d\x00",
         STR_EMPTY: b"\x00",
+        STR_MAX: b"MAX\x00",
+        STR_STEP03: b"STEP 0.3\x00",
+        STR_STEP01: b"STEP 0.1\x00",
     }
     for va, payload in strings.items():
         off = va - BASE
@@ -680,6 +1154,10 @@ boot_init:
         base[off:off + len(payload)] = payload
     # pad the rest of the used cave with FF (it already is, but make it deterministic)
     # Only overwrite bytes we claimed; untouched FF remains.
+    # Overlay the validated Firmware Lab native-TTL fixes (Nikon local TTL
+    # saturation + master TX frames).  This is now part of the build baseline:
+    # every future custom image keeps the TTL fix.
+    base = bytearray(apply_native_ttl_bytes(bytes(base)))
     # Recompute MD5 footer.
     base[FOOTER:FOOTER + 16] = hashlib.md5(base[:FOOTER]).digest()
 
